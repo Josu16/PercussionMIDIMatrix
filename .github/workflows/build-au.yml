@@ -1,0 +1,46 @@
+name: Build experimental AU
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  core-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --parallel 2
+      - run: ctest --test-dir build --output-on-failure
+  build-intel:
+    runs-on: macos-15-intel
+    needs: core-tests
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure for Intel Big Sur
+        run: cmake -S . -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+      - name: Build Release
+        run: cmake --build build --config Release --target PercussionMIDIMatrix_AU --parallel 2
+      - name: Verify and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          component="$(find build -type d -name 'Percussion MIDI Matrix.component' -print -quit)"
+          test -n "$component"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$component/Contents/Info.plist")
+          binary="$component/Contents/MacOS/$executable"
+          lipo -archs "$binary" | grep -qw x86_64
+          vtool -show-build "$binary"
+          codesign --force --sign - "$component"
+          codesign --verify --deep --strict "$component"
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          ditto "$component" "$HOME/Library/Audio/Plug-Ins/Components/$(basename "$component")"
+          auval -v aumi Pm01 PmMx
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent "$component" dist/PercussionMIDIMatrix-0.1.0-intel.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PercussionMIDIMatrix-0.1.0-intel
+          path: dist/PercussionMIDIMatrix-0.1.0-intel.zip
+          if-no-files-found: error
