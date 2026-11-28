@@ -22,25 +22,65 @@ jobs:
         run: cmake -S . -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
       - name: Build Release
         run: cmake --build build --config Release --target PercussionMIDIMatrix_AU --parallel 2
-      - name: Verify and package
+      - name: Verify binary metadata and package
+        id: package
         shell: bash
         run: |
           set -euo pipefail
-          component="$(find build -type d -name 'Percussion MIDI Matrix.component' -print -quit)"
-          test -n "$component"
-          executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$component/Contents/Info.plist")
+          component="build/PercussionMIDIMatrix_artefacts/Release/AU/Percussion MIDI Matrix.component"
+          plist="$component/Contents/Info.plist"
+          test -f "$plist"
+          /usr/libexec/PlistBuddy -c 'Print :AudioComponents' "$plist"
+          type=$(/usr/libexec/PlistBuddy -c 'Print :AudioComponents:0:type' "$plist")
+          subtype=$(/usr/libexec/PlistBuddy -c 'Print :AudioComponents:0:subtype' "$plist")
+          manufacturer=$(/usr/libexec/PlistBuddy -c 'Print :AudioComponents:0:manufacturer' "$plist")
+          test "$type" = aumi
+          test "$subtype" = Pm01
+          test "$manufacturer" = PmMx
+          executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$plist")
           binary="$component/Contents/MacOS/$executable"
-          lipo -archs "$binary" | grep -qw x86_64
-          vtool -show-build "$binary"
+          test "$(lipo -archs "$binary")" = x86_64
+          vtool -show-build "$binary" | tee build-version.txt
+          grep -Eq 'minos[[:space:]]+11\.0([[:space:]]|$)' build-version.txt
           codesign --force --sign - "$component"
           codesign --verify --deep --strict "$component"
-          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
-          ditto "$component" "$HOME/Library/Audio/Plug-Ins/Components/$(basename "$component")"
-          auval -v aumi Pm01 PmMx
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "$component" dist/PercussionMIDIMatrix-0.1.0-intel.zip
-      - uses: actions/upload-artifact@v4
+          echo "component=$component" >> "$GITHUB_OUTPUT"
+          echo "type=$type" >> "$GITHUB_OUTPUT"
+          echo "subtype=$subtype" >> "$GITHUB_OUTPUT"
+          echo "manufacturer=$manufacturer" >> "$GITHUB_OUTPUT"
+      - name: Install, refresh AU registry and validate
+        id: validate
+        shell: bash
+        env:
+          COMPONENT: ${{ steps.package.outputs.component }}
+          AU_TYPE: ${{ steps.package.outputs.type }}
+          AU_SUBTYPE: ${{ steps.package.outputs.subtype }}
+          AU_MANUFACTURER: ${{ steps.package.outputs.manufacturer }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          ditto "$COMPONENT" "$HOME/Library/Audio/Plug-Ins/Components/$(basename "$COMPONENT")"
+          touch "$HOME/Library/Audio/Plug-Ins/Components"
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          for attempt in 1 2 3 4 5; do
+            echo "Registration attempt $attempt"
+            auval -a > dist/au-list.txt 2>&1 || true
+            if grep -Eq "^[[:space:]]*$AU_TYPE[[:space:]]+$AU_SUBTYPE[[:space:]]+$AU_MANUFACTURER([[:space:]]|$)" dist/au-list.txt; then
+              auval -v "$AU_TYPE" "$AU_SUBTYPE" "$AU_MANUFACTURER" 2>&1 | tee dist/auval.txt
+              grep -q 'AU VALIDATION SUCCEEDED' dist/auval.txt
+              exit 0
+            fi
+            sleep 3
+          done
+          cat dist/au-list.txt
+          auval -v "$AU_TYPE" "$AU_SUBTYPE" "$AU_MANUFACTURER" 2>&1 | tee dist/auval.txt
+          grep -q 'AU VALIDATION SUCCEEDED' dist/auval.txt
+      - name: Upload experimental build and validation logs
+        if: ${{ always() && steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
         with:
-          name: PercussionMIDIMatrix-0.1.0-intel
-          path: dist/PercussionMIDIMatrix-0.1.0-intel.zip
+          name: PercussionMIDIMatrix-0.1.0-intel-auval-${{ steps.validate.outcome }}
+          path: dist/
           if-no-files-found: error
