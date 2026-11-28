@@ -1,11 +1,13 @@
 cmake_minimum_required(VERSION 3.22)
-project(PercussionMIDIMatrix VERSION 0.1.0 LANGUAGES CXX)
+project(PercussionMIDIMatrix VERSION 0.4.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 enable_testing()
 add_executable(FilterCoreTests Tests/FilterCoreTests.cpp)
 add_test(NAME FilterCoreTests COMMAND FilterCoreTests)
+add_executable(MatrixCoreTests Tests/MatrixCoreTests.cpp)
+add_test(NAME MatrixCoreTests COMMAND MatrixCoreTests)
 if(NOT APPLE)
     return()
 endif()
@@ -28,7 +30,7 @@ juce_add_plugin(PercussionMIDIMatrix
     NEEDS_MIDI_OUTPUT TRUE
     IS_MIDI_EFFECT TRUE
     COPY_PLUGIN_AFTER_BUILD FALSE)
-target_sources(PercussionMIDIMatrix PRIVATE Source/Plugin.cpp Source/FilterCore.h)
+target_sources(PercussionMIDIMatrix PRIVATE Source/Plugin.cpp Source/MatrixCore.h)
 target_compile_definitions(PercussionMIDIMatrix PUBLIC
     JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
 target_link_libraries(PercussionMIDIMatrix PRIVATE
