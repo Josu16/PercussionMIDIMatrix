@@ -1,4 +1,4 @@
-# Percussion MIDI Matrix v1.0.0 — release candidate
+# Percussion MIDI Matrix v1.0.1 — release candidate
 
 Native AUv2 MIDI FX for Intel x86-64, macOS 11 deployment target and MainStage. Keep the v0.4.0 binary and a copy of your concert for rollback.
 
@@ -19,3 +19,6 @@ User measurements on a MacBook Pro 2012, Big Sur, MainStage 3.6.3, 48 kHz / 64 s
 
 ## Acceptance before live use
 Save a backup concert and old binary; verify state migration, group mappings, remap, offsets and limits on multiple channels; test notes 1 and 127 and zero-velocity releases, group changes and many-to-one remaps; reopen saved concert and confirm rules; run a sustained rehearsal at 48 kHz/64 samples with three instances. CI auval does not substitute for these checks. The binary is ad-hoc signed, not notarized.
+
+## v1.0.1 hotfix
+Preserve the group selector ID when updating names and guard invalid indices. Regression test models JUCE 8.0.9 selection invalidation. MIDI engine and saved state format unchanged. Host confirmation required.

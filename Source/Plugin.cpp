@@ -1,5 +1,6 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "MatrixCore.h"
+#include "EditorSelection.h"
 #include <mutex>
 
 class MatrixEditor;
@@ -106,10 +107,11 @@ public:
     struct GroupInfo { juce::String name; int channel=-1; };
     GroupInfo info(unsigned slot) {
         const std::lock_guard<std::mutex> lock(meta);
-        return infos[slot];
+        return slot<pmm::Slots?infos[slot]:GroupInfo{};
     }
     void assignGroup(unsigned slot, int ch, const juce::String& name) {
         const std::lock_guard<std::mutex> lock(meta);
+        if (slot>=pmm::Slots || ch < -1 || ch>=int(pmm::Channels)) return;
         if (infos[slot].channel != ch) {
             for (unsigned c=0;c<pmm::Channels;++c)
                 for (unsigned n=0;n<pmm::Notes;++n)
@@ -209,7 +211,7 @@ public:
     explicit MatrixEditor(PercussionMatrix& owner) : AudioProcessorEditor(owner), p(owner)
     {
         setSize(760,660);
-        addAndMakeVisible(title); title.setText("PERCUSSION MIDI MATRIX  /  1.0.0",juce::dontSendNotification);
+        addAndMakeVisible(title); title.setText("PERCUSSION MIDI MATRIX  /  1.0.1",juce::dontSendNotification);
         title.setFont(juce::Font(juce::FontOptions(20.0f,juce::Font::bold)));
         addAndMakeVisible(channel);
         for (int i=1;i<=16;++i) channel.addItem("Channel "+juce::String(i),i);
@@ -335,26 +337,29 @@ private:
         minimum.setEnabled(limitOn.getToggleState());
         maximum.setEnabled(limitOn.getToggleState());
     }
-    unsigned ch() const { return unsigned(channel.getSelectedId()-1); }
-    unsigned gid() const { return unsigned(slot.getSelectedId()-1); }
+    unsigned ch() const { return pmm::selectionIndex(channel.getSelectedId(),pmm::Channels); }
+    unsigned gid() const { return pmm::selectionIndex(slot.getSelectedId(),pmm::Slots); }
     void refresh() {
-        const auto g=p.info(gid());
+        const auto selectedGroup=gid();
+        const auto g=p.info(selectedGroup);
+        std::array<juce::String,pmm::Slots> labels;
         for(unsigned i=0;i<pmm::Slots;++i) {
             const auto info=p.info(i);
-            slot.changeItemText(int(i+1),"Group "+juce::String(i+1)+(info.name.isNotEmpty()?" - "+info.name:juce::String{}));
+            labels[i]="Group "+juce::String(i+1)+(info.name.isNotEmpty()?" - "+info.name:juce::String{});
         }
+        pmm::refreshGroupLabels(slot,selectedGroup,labels,juce::dontSendNotification);
         name.setText(g.name,false);
         create.setEnabled(g.channel<0 || g.channel==int(ch()));
         remove.setEnabled(g.channel>=0);
-        if (attached!=int(gid())) {
+        if (attached!=int(selectedGroup)) {
             groupAttach.reset();
-            groupAttach=std::make_unique<juce::ButtonParameterAttachment>(*p.group[gid()],groupOn,nullptr);
-            attached=int(gid());
+            groupAttach=std::make_unique<juce::ButtonParameterAttachment>(*p.group[selectedGroup],groupOn,nullptr);
+            attached=int(selectedGroup);
         }
         groupOn.setEnabled(g.channel>=0);
         for(unsigned n=0;n<128;++n) {
             const auto r=p.rules.get(ch(),n);
-            const bool member=(pmm::groups(r)&(uint32_t(1)<<gid()))!=0;
+            const bool member=(pmm::groups(r)&(uint32_t(1)<<selectedGroup))!=0;
             auto label=juce::String(n);
             if(pmm::dest(r)!=n) label+=">"+juce::String(pmm::dest(r));
             if(pmm::velocitySettings(r)&(pmm::OffsetEnabled|pmm::LimitEnabled)) label+="*";
