@@ -45,17 +45,22 @@ public:
             const auto* b = event.data;
             pmm::Decision d{true, 0};
             bool isNote = false;
+            uint8_t velocity = 0;
             if (event.numBytes == 3) {
                 const unsigned status = b[0] & 0xf0u, ch = b[0] & 15u;
                 if ((status == 0x90 || status == 0x80) && b[1] < 128) {
                     isNote = true;
-                    d = engine.note(ch,b[1],status==0x90 && b[2]!=0,
-                                    rules.get(ch,b[1]),muted,on);
+                    const auto rule = rules.get(ch,b[1]);
+                    const bool attack = status==0x90 && b[2]!=0;
+                    d = engine.note(ch,b[1],attack,rule,muted,on);
+                    velocity = b[2];
+                    if (attack && on && d.send)
+                        velocity = pmm::transformVelocity(velocity,pmm::velocitySettings(rule));
                 } else if (status == 0xb0 && (b[1]==120 || b[1]==123)) {
                     engine.resetChannel(ch);
                 }
             }
-            const bool altered = isNote && (!d.send || d.note != b[1]);
+            const bool altered = isNote && (!d.send || d.note != b[1] || velocity != b[2]);
             if (altered && !changed) {
                 changed = true;
                 scratch.clear();
@@ -68,7 +73,7 @@ public:
             }
             if (changed && d.send) {
                 if (altered) {
-                    const uint8_t mapped[] = {b[0],d.note,b[2]};
+                    const uint8_t mapped[] = {b[0],d.note,velocity};
                     scratch.addEvent(mapped,3,event.samplePosition);
                 } else {
                     scratch.addEvent(b,event.numBytes,event.samplePosition);
@@ -115,7 +120,7 @@ public:
     void getStateInformation(juce::MemoryBlock& block) override {
         const std::lock_guard<std::mutex> lock(meta);
         juce::XmlElement root("PMM");
-        root.setAttribute("version",4);
+        root.setAttribute("version",10);
         root.setAttribute("enabled",enabled->get());
         for (unsigned i=0;i<pmm::Slots;++i) {
             auto* g=root.createNewChildElement("G");
@@ -130,7 +135,8 @@ public:
                 if (r==pmm::pack(n,false,0)) continue;
                 auto* x=root.createNewChildElement("N");
                 x->setAttribute("ch",int(c)); x->setAttribute("n",int(n));
-                x->setAttribute("rule",juce::String::toHexString(juce::int64(r)));
+                x->setAttribute("rule",juce::String::toHexString(juce::int64(r & pmm::BaseMask)));
+                x->setAttribute("velocity",int(pmm::velocitySettings(r)));
             }
         copyXmlToBinary(root,block);
     }
@@ -140,13 +146,17 @@ public:
         if (size==2) {
             const auto* b=static_cast<const uint8_t*>(data);
             if (b[0]==1 && b[1]<=1) {
+                const std::lock_guard<std::mutex> lock(meta);
                 rules.defaults();
+                for (unsigned i=0;i<pmm::Slots;++i) {
+                    infos[i]={}; group[i]->setValueNotifyingHost(1.0f);
+                }
                 enabled->setValueNotifyingHost(float(b[1]));
             }
             return;
         }
         auto root=getXmlFromBinary(data,size);
-        if (!root || !root->hasTagName("PMM") || root->getIntAttribute("version")!=4) return;
+        if (!root || !root->hasTagName("PMM") || (root->getIntAttribute("version")!=4 && root->getIntAttribute("version")!=10)) return;
         const std::lock_guard<std::mutex> lock(meta);
         for (unsigned c=0;c<pmm::Channels;++c)
             for (unsigned n=0;n<pmm::Notes;++n) rules.set(c,n,pmm::pack(n,false,0));
@@ -168,7 +178,10 @@ public:
             uint32_t mask=pmm::groups(r);
             for (unsigned i=0;i<pmm::Slots;++i)
                 if (infos[i].channel!=c) mask &= ~(uint32_t(1)<<i);
-            rules.set(unsigned(c),unsigned(n),pmm::pack(pmm::dest(r),pmm::blocked(r),mask));
+            const auto base = pmm::pack(pmm::dest(r),pmm::blocked(r),mask);
+            const auto v = root->getIntAttribute("version")==10
+                ? pmm::normalizeVelocity(uint32_t(x->getIntAttribute("velocity",0))) : 0u;
+            rules.set(unsigned(c),unsigned(n),pmm::withVelocity(base,v));
         }
         enabled->setValueNotifyingHost(root->getBoolAttribute("enabled",true)?1.0f:0.0f);
     }
@@ -195,8 +208,8 @@ class MatrixEditor final : public juce::AudioProcessorEditor
 public:
     explicit MatrixEditor(PercussionMatrix& owner) : AudioProcessorEditor(owner), p(owner)
     {
-        setSize(680,590);
-        addAndMakeVisible(title); title.setText("PERCUSSION MIDI MATRIX  /  0.4.0",juce::dontSendNotification);
+        setSize(760,660);
+        addAndMakeVisible(title); title.setText("PERCUSSION MIDI MATRIX  /  1.0.0",juce::dontSendNotification);
         title.setFont(juce::Font(juce::FontOptions(20.0f,juce::Font::bold)));
         addAndMakeVisible(channel);
         for (int i=1;i<=16;++i) channel.addItem("Channel "+juce::String(i),i);
@@ -205,7 +218,7 @@ public:
         addAndMakeVisible(master); master.setButtonText("Matrix enabled");
         masterAttach=std::make_unique<juce::ButtonParameterAttachment>(*p.enabled,master,nullptr);
         addAndMakeVisible(mode);
-        mode.addItem("Block / allow",1); mode.addItem("Group membership",2); mode.addItem("Remap select",3);
+        mode.addItem("Block / allow",1); mode.addItem("Group membership",2); mode.addItem("Remap / velocity",3);
         mode.setSelectedId(1); mode.onChange=[this]{refresh();};
         addAndMakeVisible(slot);
         for(int i=1;i<=int(pmm::Slots);++i) slot.addItem("Group "+juce::String(i),i);
@@ -232,16 +245,46 @@ public:
         addAndMakeVisible(apply); apply.setButtonText("Apply remap");
         apply.onClick=[this]{
             const auto r=p.rules.get(ch(),selected);
-            p.rules.set(ch(),selected,pmm::pack(unsigned(target.getValue()),pmm::blocked(r),pmm::groups(r)));
+            p.rules.set(ch(),selected,pmm::withVelocity(pmm::pack(unsigned(target.getValue()),pmm::blocked(r),pmm::groups(r)),pmm::velocitySettings(r)));
             refresh();
         };
         addAndMakeVisible(clear); clear.setButtonText("Remove remap");
         clear.onClick=[this]{
             const auto r=p.rules.get(ch(),selected);
-            p.rules.set(ch(),selected,pmm::pack(selected,pmm::blocked(r),pmm::groups(r)));
+            p.rules.set(ch(),selected,pmm::withVelocity(pmm::pack(selected,pmm::blocked(r),pmm::groups(r)),pmm::velocitySettings(r)));
             refresh();
         };
         addAndMakeVisible(detail);
+        addAndMakeVisible(velocityTitle);
+        velocityTitle.setText("VELOCITY  /  selected input note  /  Apply to save",juce::dontSendNotification);
+        velocityTitle.setFont(juce::Font(juce::FontOptions(14.0f,juce::Font::bold)));
+        addAndMakeVisible(offsetOn); offsetOn.setButtonText("Offset");
+        addAndMakeVisible(limitOn); limitOn.setButtonText("Min / max");
+        configureSlider(offset,-126,126); configureSlider(minimum,1,127); configureSlider(maximum,1,127);
+        offset.setTooltip("Signed velocity adjustment, before limiting");
+        minimum.setTooltip("Minimum attack velocity"); maximum.setTooltip("Maximum attack velocity");
+        addAndMakeVisible(offsetLabel); offsetLabel.setText("Offset",juce::dontSendNotification);
+        addAndMakeVisible(minLabel); minLabel.setText("Min",juce::dontSendNotification);
+        addAndMakeVisible(maxLabel); maxLabel.setText("Max",juce::dontSendNotification);
+        addAndMakeVisible(applyVelocity); applyVelocity.setButtonText("Apply velocity");
+        applyVelocity.onClick=[this]{
+            const auto r=p.rules.get(ch(),selected);
+            const auto v=pmm::packVelocity(int(offset.getValue()),int(minimum.getValue()),int(maximum.getValue()),
+                                           offsetOn.getToggleState(),limitOn.getToggleState());
+            p.rules.set(ch(),selected,pmm::withVelocity(r,v)); refresh();
+        };
+        addAndMakeVisible(clearVelocity); clearVelocity.setButtonText("Reset velocity");
+        clearVelocity.onClick=[this]{
+            p.rules.set(ch(),selected,pmm::withVelocity(p.rules.get(ch(),selected),0)); refresh();
+        };
+        minimum.onValueChange=[this]{
+            if(minimum.getValue()>maximum.getValue()) maximum.setValue(minimum.getValue(),juce::dontSendNotification);
+        };
+        maximum.onValueChange=[this]{
+            if(maximum.getValue()<minimum.getValue()) minimum.setValue(maximum.getValue(),juce::dontSendNotification);
+        };
+        offsetOn.onClick=[this]{updateVelocityControls();};
+        limitOn.onClick=[this]{updateVelocityControls();};
         for(unsigned n=0;n<128;++n) {
             addAndMakeVisible(notes[n]);
             notes[n].onClick=[this,n]{
@@ -260,7 +303,7 @@ public:
         title.setBounds(a.removeFromTop(32));
         auto row=a.removeFromTop(34); channel.setBounds(row.removeFromLeft(125).reduced(2));
         master.setBounds(row.removeFromLeft(160).reduced(2)); mode.setBounds(row.removeFromLeft(180).reduced(2));
-        row=a.removeFromTop(34); slot.setBounds(row.removeFromLeft(100).reduced(2));
+        row=a.removeFromTop(34); slot.setBounds(row.removeFromLeft(175).reduced(2));
         name.setBounds(row.removeFromLeft(140).reduced(2)); create.setBounds(row.removeFromLeft(105).reduced(2));
         remove.setBounds(row.removeFromLeft(100).reduced(2)); groupOn.setBounds(row.reduced(2));
         row=a.removeFromTop(30); all.setBounds(row.removeFromLeft(100).reduced(2));
@@ -271,12 +314,35 @@ public:
         a.removeFromTop(h*8+8);
         row=a.removeFromTop(36); target.setBounds(row.removeFromLeft(290).reduced(2));
         apply.setBounds(row.removeFromLeft(135).reduced(2)); clear.setBounds(row.removeFromLeft(135).reduced(2));
+        velocityTitle.setBounds(a.removeFromTop(25));
+        row=a.removeFromTop(34);
+        offsetOn.setBounds(row.removeFromLeft(78).reduced(2)); offsetLabel.setBounds(row.removeFromLeft(43));
+        offset.setBounds(row.removeFromLeft(135).reduced(2));
+        limitOn.setBounds(row.removeFromLeft(95).reduced(2)); minLabel.setBounds(row.removeFromLeft(30));
+        minimum.setBounds(row.removeFromLeft(120).reduced(2)); maxLabel.setBounds(row.removeFromLeft(32));
+        maximum.setBounds(row.reduced(2));
+        row=a.removeFromTop(34); applyVelocity.setBounds(row.removeFromLeft(150).reduced(2));
+        clearVelocity.setBounds(row.removeFromLeft(150).reduced(2));
     }
 private:
+    void configureSlider(juce::Slider& s,int lo,int hi) {
+        addAndMakeVisible(s); s.setRange(lo,hi,1);
+        s.setSliderStyle(juce::Slider::LinearHorizontal);
+        s.setTextBoxStyle(juce::Slider::TextBoxRight,false,48,22);
+    }
+    void updateVelocityControls() {
+        offset.setEnabled(offsetOn.getToggleState());
+        minimum.setEnabled(limitOn.getToggleState());
+        maximum.setEnabled(limitOn.getToggleState());
+    }
     unsigned ch() const { return unsigned(channel.getSelectedId()-1); }
     unsigned gid() const { return unsigned(slot.getSelectedId()-1); }
     void refresh() {
         const auto g=p.info(gid());
+        for(unsigned i=0;i<pmm::Slots;++i) {
+            const auto info=p.info(i);
+            slot.changeItemText(int(i+1),"Group "+juce::String(i+1)+(info.name.isNotEmpty()?" - "+info.name:juce::String{}));
+        }
         name.setText(g.name,false);
         create.setEnabled(g.channel<0 || g.channel==int(ch()));
         remove.setEnabled(g.channel>=0);
@@ -291,27 +357,38 @@ private:
             const bool member=(pmm::groups(r)&(uint32_t(1)<<gid()))!=0;
             auto label=juce::String(n);
             if(pmm::dest(r)!=n) label+=">"+juce::String(pmm::dest(r));
+            if(pmm::velocitySettings(r)&(pmm::OffsetEnabled|pmm::LimitEnabled)) label+="*";
             notes[n].setButtonText(label);
             const auto colour=mode.getSelectedId()==2
                 ? (member?juce::Colour(0xff327cad):juce::Colour(0xff394149))
                 : (pmm::blocked(r)?juce::Colour(0xff923d3d):juce::Colour(0xff28674d));
             notes[n].setColour(juce::TextButton::buttonColourId,colour);
-            notes[n].setColour(juce::TextButton::textColourOffId,juce::Colours::white);
-            notes[n].setTooltip("Note "+juce::String(n));
+            notes[n].setColour(juce::TextButton::textColourOffId,n==selected?juce::Colour(0xffffdc88):juce::Colours::white);
+            const auto v=pmm::velocitySettings(r);
+            notes[n].setTooltip("Note "+juce::String(n)+" -> "+juce::String(pmm::dest(r))
+                + " | Offset "+juce::String(pmm::offsetOf(v)) + " | Limits "
+                + juce::String(pmm::minOf(v))+"-"+juce::String(pmm::maxOf(v)));
         }
         const auto r=p.rules.get(ch(),selected);
         detail.setText("Note "+juce::String(selected)+"  ->  "+juce::String(pmm::dest(r))
                        +(g.channel>=0?"   | Group CH "+juce::String(g.channel+1):"   | Empty group"),
                        juce::dontSendNotification);
         target.setValue(pmm::dest(r),juce::dontSendNotification);
+        const auto v=pmm::velocitySettings(r);
+        offset.setValue(pmm::offsetOf(v),juce::dontSendNotification);
+        minimum.setValue(pmm::minOf(v),juce::dontSendNotification);
+        maximum.setValue(pmm::maxOf(v),juce::dontSendNotification);
+        offsetOn.setToggleState((v&pmm::OffsetEnabled)!=0,juce::dontSendNotification);
+        limitOn.setToggleState((v&pmm::LimitEnabled)!=0,juce::dontSendNotification);
+        updateVelocityControls();
     }
     PercussionMatrix& p;
-    juce::Label title,detail;
+    juce::Label title,detail,velocityTitle,offsetLabel,minLabel,maxLabel;
     juce::ComboBox channel,mode,slot;
     juce::TextEditor name;
-    juce::ToggleButton master,groupOn;
-    juce::TextButton create,remove,all,none,apply,clear;
-    juce::Slider target;
+    juce::ToggleButton master,groupOn,offsetOn,limitOn;
+    juce::TextButton create,remove,all,none,apply,clear,applyVelocity,clearVelocity;
+    juce::Slider target,offset,minimum,maximum;
     std::array<juce::TextButton,128> notes;
     std::unique_ptr<juce::ButtonParameterAttachment> masterAttach,groupAttach;
     unsigned selected=36;
