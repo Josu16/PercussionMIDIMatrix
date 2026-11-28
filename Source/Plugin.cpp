@@ -256,7 +256,7 @@ public:
         };
         addAndMakeVisible(detail);
         addAndMakeVisible(velocityTitle);
-        velocityTitle.setText("VELOCITY  /  selected input note",juce::dontSendNotification);
+        velocityTitle.setText("VELOCITY  /  selected input note  /  Apply to save",juce::dontSendNotification);
         velocityTitle.setFont(juce::Font(juce::FontOptions(14.0f,juce::Font::bold)));
         addAndMakeVisible(offsetOn); offsetOn.setButtonText("Offset");
         addAndMakeVisible(limitOn); limitOn.setButtonText("Min / max");
@@ -303,7 +303,7 @@ public:
         title.setBounds(a.removeFromTop(32));
         auto row=a.removeFromTop(34); channel.setBounds(row.removeFromLeft(125).reduced(2));
         master.setBounds(row.removeFromLeft(160).reduced(2)); mode.setBounds(row.removeFromLeft(180).reduced(2));
-        row=a.removeFromTop(34); slot.setBounds(row.removeFromLeft(100).reduced(2));
+        row=a.removeFromTop(34); slot.setBounds(row.removeFromLeft(175).reduced(2));
         name.setBounds(row.removeFromLeft(140).reduced(2)); create.setBounds(row.removeFromLeft(105).reduced(2));
         remove.setBounds(row.removeFromLeft(100).reduced(2)); groupOn.setBounds(row.reduced(2));
         row=a.removeFromTop(30); all.setBounds(row.removeFromLeft(100).reduced(2));
@@ -339,6 +339,10 @@ private:
     unsigned gid() const { return unsigned(slot.getSelectedId()-1); }
     void refresh() {
         const auto g=p.info(gid());
+        for(unsigned i=0;i<pmm::Slots;++i) {
+            const auto info=p.info(i);
+            slot.changeItemText(int(i+1),"Group "+juce::String(i+1)+(info.name.isNotEmpty()?" - "+info.name:juce::String{}));
+        }
         name.setText(g.name,false);
         create.setEnabled(g.channel<0 || g.channel==int(ch()));
         remove.setEnabled(g.channel>=0);
@@ -359,7 +363,7 @@ private:
                 ? (member?juce::Colour(0xff327cad):juce::Colour(0xff394149))
                 : (pmm::blocked(r)?juce::Colour(0xff923d3d):juce::Colour(0xff28674d));
             notes[n].setColour(juce::TextButton::buttonColourId,colour);
-            notes[n].setColour(juce::TextButton::textColourOffId,juce::Colours::white);
+            notes[n].setColour(juce::TextButton::textColourOffId,n==selected?juce::Colour(0xffffdc88):juce::Colours::white);
             const auto v=pmm::velocitySettings(r);
             notes[n].setTooltip("Note "+juce::String(n)+" -> "+juce::String(pmm::dest(r))
                 + " | Offset "+juce::String(pmm::offsetOf(v)) + " | Limits "
