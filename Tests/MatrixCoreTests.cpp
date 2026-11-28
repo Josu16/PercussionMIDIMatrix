@@ -4,6 +4,28 @@
 #define CHECK(x) do { if (!(x)) { std::cerr << "FAIL line " << __LINE__ << '\n'; return EXIT_FAILURE; } } while (false)
 int main()
 {
+    // Exhaustively verify every attack velocity against signed offset,
+    // boundary limits and independent enable flags. Releases stay zero.
+    for (int shift=-126; shift<=126; ++shift)
+        for (int v=0; v<=127; ++v)
+            for (int flags=0; flags<4; ++flags) {
+                const auto packed=pmm::packVelocity(shift,20,110,(flags&1)!=0,(flags&2)!=0);
+                const int expected=v==0?0:std::clamp(v+((flags&1)?shift:0),
+                                                     (flags&2)?20:1,(flags&2)?110:127);
+                CHECK(pmm::transformVelocity(uint8_t(v),packed)==expected);
+                CHECK(pmm::normalizeVelocity(packed)==packed);
+                CHECK(pmm::offsetOf(packed)==shift);
+            }
+    for (int lo=1; lo<=127; ++lo)
+        for (int hi=lo; hi<=127; ++hi)
+            for (int v=1; v<=127; ++v)
+                CHECK(pmm::transformVelocity(uint8_t(v),pmm::packVelocity(0,lo,hi,false,true))==std::clamp(v,lo,hi));
+    const auto packed=pmm::packVelocity(-126,100,100,true,true);
+    const auto combined=pmm::withVelocity(pmm::pack(90,true,0xffffffffu),packed);
+    CHECK(pmm::dest(combined)==90 && pmm::blocked(combined) && pmm::groups(combined)==0xffffffffu);
+    CHECK(pmm::velocitySettings(combined)==packed);
+    CHECK(pmm::transformVelocity(127,packed)==100);
+    CHECK(pmm::withVelocity(combined,0)==pmm::pack(90,true,0xffffffffu));
     pmm::Rules r;
     pmm::Engine e;
     for (unsigned ch=0; ch<16; ++ch)
@@ -45,5 +67,5 @@ int main()
     CHECK(d.send && d.note==42);
     e.resetChannel(0);
     CHECK(e.note(0,1,false,0,0,true).send);
-    std::cout << "PASS: 2048 rules, groups, bypass, remap, collision, edits, repeated hits and overflow\n";
+    std::cout << "PASS: 2048 rules, groups, bypass, remap, collision, edits, repeated hits, overflow, velocity offsets and limits\n";
 }
