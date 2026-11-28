@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <limits>
@@ -15,6 +16,39 @@ constexpr uint64_t pack(unsigned dest, bool blocked, uint32_t groups) noexcept {
 constexpr unsigned dest(uint64_t r) noexcept { return unsigned(r & 127u); }
 constexpr bool blocked(uint64_t r) noexcept { return (r & Block) != 0; }
 constexpr uint32_t groups(uint64_t r) noexcept { return uint32_t(r >> 8); }
+// Low 40 bits retain the v0.4 rule format. Upper 24 bits store velocity settings.
+// A zero upper word is neutral and incurs no velocity calculation.
+constexpr uint64_t BaseMask = (uint64_t(1) << 40) - 1;
+constexpr uint32_t OffsetEnabled = 1u << 22, LimitEnabled = 1u << 23;
+constexpr uint32_t velocitySettings(uint64_t r) noexcept { return uint32_t(r >> 40); }
+constexpr uint64_t withVelocity(uint64_t r, uint32_t v) noexcept {
+    return (r & BaseMask) | (uint64_t(v & 0xffffffu) << 40);
+}
+constexpr uint32_t packVelocity(int offset, int lo, int hi, bool offsetOn, bool limitOn) noexcept {
+    offset = std::clamp(offset, -126, 126);
+    lo = std::clamp(lo, 1, 127);
+    hi = std::clamp(hi, lo, 127);
+    return uint32_t(offset < 0 ? offset + 256 : offset)
+         | (uint32_t(lo - 1) << 8) | (uint32_t(127 - hi) << 15)
+         | (offsetOn ? OffsetEnabled : 0u) | (limitOn ? LimitEnabled : 0u);
+}
+constexpr int offsetOf(uint32_t v) noexcept {
+    const int x = int(v & 255u);
+    return x >= 128 ? x - 256 : x;
+}
+constexpr int minOf(uint32_t v) noexcept { return int((v >> 8) & 127u) + 1; }
+constexpr int maxOf(uint32_t v) noexcept { return 127 - int((v >> 15) & 127u); }
+constexpr uint32_t normalizeVelocity(uint32_t v) noexcept {
+    return packVelocity(offsetOf(v), minOf(v), maxOf(v),
+                        (v & OffsetEnabled) != 0, (v & LimitEnabled) != 0);
+}
+constexpr uint8_t transformVelocity(uint8_t input, uint32_t v) noexcept {
+    if (input == 0 || (v & (OffsetEnabled | LimitEnabled)) == 0) return input;
+    const int adjusted = int(input) + ((v & OffsetEnabled) ? offsetOf(v) : 0);
+    const int lo = (v & LimitEnabled) ? minOf(v) : 1;
+    const int hi = (v & LimitEnabled) ? maxOf(v) : 127;
+    return uint8_t(std::clamp(adjusted, lo, hi));
+}
 constexpr bool excluded(unsigned n) noexcept {
     return n == 76 || n == 77 || n == 66 || n == 65 || n == 83 || n == 58;
 }
