@@ -1,3 +1,13 @@
-# Percussion MIDI Matrix
+# Percussion MIDI Matrix v0.4.0 (experimental)
 
-Experimental native Audio Unit MIDI FX for Intel macOS 11 and MainStage 3.6.3. Target: 48 kHz, 64 samples. Not yet built or validated.
+Native AUv2 MIDI FX, Intel x86-64, macOS 11 deployment target. Keep v0.1.0 as the performance reference.
+
+- Select a MIDI channel and Block / allow mode; click note cells or use Allow all / Block all. The six channel-9 exclusions are the initial defaults.
+- Select one of 32 stable group slots, enter a name and click Assign group. Switch to Group membership mode and click notes. Group enabled controls passage (on = pass). Any disabled group blocks its member notes, and permanent blocks take precedence. Each group belongs to one channel. To change its channel, delete and reassign the slot (also clears membership). MainStage sees fixed Group 1–32 parameters, not custom names. Reused slots retain their automation binding and on/off state; check that state when assigning a group.
+- Remap select mode: select a source note, set the destination slider, click Apply remap. Remove remap restores the original pitch. Many sources may map to one destination. Remaps are one step, source rules take precedence, and velocity is unchanged.
+- Use Matrix enabled for bypassing rules, rather than host bypass while holding notes. A bounded FIFO per source tracks attacks, including suppressed attacks; a converged destination receives its release after its final tracked attack. For overlapping identical MIDI notes FIFO is a convention, not a MIDI voice ID. If eight distinct consecutive destination runs are pending, further attacks for that source are suppressed until the overflow releases drain. CC 120/123 clears channel history; other messages (including poly pressure) are unchanged. Hosts may skip processing in bypass; stop playback and release notes before using host bypass, editing bulk settings or loading state.
+- Rules and group state are stored in the plugin state; v0.1 state migration restores default exclusions and the old master parameter value. GUI is an initial functional editor, not final design. Velocity processing remains planned for v0.5.
+
+The real-time rule lookup is atomic and constant time; group masks are updated when parameters change. No periodic UI refresh, logging, or custom heap allocation in the note engine. JUCE buffers may allocate on exceptional large bursts. No claim of hard-real-time guarantees or measured v0.4 performance yet.
+
+Use only in a copy of the concert until tested. Compare no MIDI FX, v0.1 and v0.4 under identical MIDI/audio conditions at 48 kHz / 64 samples. Check repeated hits, mapping changes, group automation, state recall and many-to-one destinations. CI auval does not replace MainStage testing.
