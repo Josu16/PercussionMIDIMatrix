@@ -45,7 +45,7 @@ jobs:
           codesign --force --sign - "$component"
           codesign --verify --deep --strict "$component"
           mkdir -p dist
-          ditto -c -k --sequesterRsrc --keepParent "$component" dist/PercussionMIDIMatrix-0.1.0-intel.zip
+          ditto -c -k --sequesterRsrc --keepParent "$component" dist/PercussionMIDIMatrix-0.4.0-intel.zip
           echo "component=$component" >> "$GITHUB_OUTPUT"
           echo "type=$type" >> "$GITHUB_OUTPUT"
           echo "subtype=$subtype" >> "$GITHUB_OUTPUT"
@@ -81,6 +81,6 @@ jobs:
         if: ${{ always() && steps.package.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: PercussionMIDIMatrix-0.1.0-intel-auval-${{ steps.validate.outcome }}
+          name: PercussionMIDIMatrix-0.4.0-intel-auval-${{ steps.validate.outcome }}
           path: dist/
           if-no-files-found: error
