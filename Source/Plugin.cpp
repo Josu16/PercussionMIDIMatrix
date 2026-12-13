@@ -63,14 +63,18 @@ public:
                     const auto rule = rules.get(ch,b[1]);
                     const bool attack = status==0x90 && b[2]!=0;
                     pmm::Destinations mapping=0;
-                    if(attack && on && !pmm::isBlocked(rule,muted)) {
-                        const auto i=pmm::index(ch,b[1]);
-                        mapping=rules.mappings[i].load(std::memory_order_relaxed);
-                        if(mapping && remapMuted)
-                            mapping=pmm::gatedDestinations(b[1],mapping,
-                                rules.routeGates[i].load(std::memory_order_relaxed),remapMuted);
+                    if(attack) {
+                        if(!on) mapping=pmm::single(b[1]);
+                        else if(!pmm::isBlocked(rule,muted)) {
+                            const auto i=pmm::index(ch,b[1]);
+                            mapping=rules.mappings[i].load(std::memory_order_relaxed);
+                            if(!mapping) mapping=pmm::single(pmm::dest(rule));
+                            else if(remapMuted)
+                                mapping=pmm::gatedDestinations(b[1],mapping,
+                                    rules.routeGates[i].load(std::memory_order_relaxed),remapMuted);
+                        }
                     }
-                    outputs = engine.noteMulti(ch,b[1],attack,rule,muted,on,mapping);
+                    outputs=engine.noteResolved(ch,b[1],attack,mapping);
                     velocity = b[2];
                     if (attack && on && outputs)
                         velocity = pmm::transformVelocity(velocity,pmm::velocitySettings(rule));
@@ -196,7 +200,7 @@ public:
                 rules.defaults();
                 for (unsigned i=0;i<pmm::Slots;++i) {
                     infos[i]={}; group[i]->setValueNotifyingHost(1.0f);
-                    remapNames[i]={}; remapGroup[i]->setValueNotifyingHost(1.0f);
+                    remapNames[i]=juce::String{}; remapGroup[i]->setValueNotifyingHost(1.0f);
                 }
                 enabled->setValueNotifyingHost(float(b[1]));
             }
@@ -213,7 +217,7 @@ public:
             }
         for (unsigned i=0;i<pmm::Slots;++i) {
             infos[i]={}; group[i]->setValueNotifyingHost(1.0f);
-                    remapNames[i]={}; remapGroup[i]->setValueNotifyingHost(1.0f);
+                    remapNames[i]=juce::String{}; remapGroup[i]->setValueNotifyingHost(1.0f);
         }
         for (auto* g : root->getChildIterator()) {
             if(g->hasTagName("R")) {
