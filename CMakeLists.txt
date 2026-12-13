@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(PercussionMIDIMatrix VERSION 1.2.0 LANGUAGES CXX)
+project(PercussionMIDIMatrix VERSION 1.2.1 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -39,3 +39,8 @@ target_link_libraries(PercussionMIDIMatrix PRIVATE
     juce::juce_audio_processors
     juce::juce_recommended_config_flags
     juce::juce_recommended_warning_flags)
+
+# Exercise the actual processor/editor state path on the macOS runner.
+add_executable(PresetStateTests Tests/PresetStateTests.cpp)
+target_link_libraries(PresetStateTests PRIVATE PercussionMIDIMatrix juce::juce_audio_processors)
+add_test(NAME PresetStateTests COMMAND PresetStateTests)
