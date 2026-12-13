@@ -196,10 +196,15 @@ class Engine {
 public:
     Destinations noteMulti(unsigned ch,unsigned n,bool attack,uint64_t rule,
                            uint32_t muted,bool enabled,Destinations mapping=0) noexcept {
+        const auto targets=attack
+            ? (enabled && isBlocked(rule,muted)
+                ? Destinations(0) : !enabled ? single(n) : mapping ? mapping : single(dest(rule)))
+            : Destinations(0);
+        return noteResolved(ch,n,attack,targets);
+    }
+    Destinations noteResolved(unsigned ch,unsigned n,bool attack,Destinations targets) noexcept {
         auto& h=histories[index(ch,n)];
         if(attack) {
-            const auto targets=enabled && isBlocked(rule,muted)
-                ? Destinations(0) : !enabled ? single(n) : mapping ? mapping : single(dest(rule));
             if(!h.push(targets)) return 0;
             for(auto d=targets;d;d>>=8) ++active[index(ch,first(d))];
             return targets;
