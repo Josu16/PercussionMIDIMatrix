@@ -57,14 +57,16 @@ static_assert(std::atomic<uint32_t>::is_always_lock_free, "Native lock-free 32-b
 
 struct Rules {
     std::array<std::atomic<uint64_t>, Channels * Notes> data{};
-    std::atomic<uint32_t> muted{0};
+    std::atomic<uint32_t> muted{0}, remapMuted{0};
+    std::array<std::atomic<uint64_t>,Channels*Notes> routeGates{};
     std::array<std::atomic<uint64_t>,Channels*Notes> mappings{};
     Rules() noexcept { defaults(); }
     void defaults() noexcept {
         for (unsigned ch = 0; ch < Channels; ++ch)
             for (unsigned n = 0; n < Notes; ++n)
                 { data[index(ch,n)].store(pack(n, ch == 8 && excluded(n), 0), std::memory_order_relaxed);
-                  mappings[index(ch,n)].store(0,std::memory_order_relaxed); }
+                  mappings[index(ch,n)].store(0,std::memory_order_relaxed);
+                  routeGates[index(ch,n)].store(0,std::memory_order_relaxed); }
     }
     uint64_t get(unsigned ch, unsigned n) const noexcept {
         return data[index(ch,n)].load(std::memory_order_relaxed);
@@ -110,6 +112,54 @@ inline bool parseDestinations(const char* p,Destinations& result) noexcept {
         if(*p++!=',') return false;
     }
 }
+// Each destination has a 6-bit gate: 0 = unconditional, 1..32 = remap group.
+// The list and gate word are configuration edits (transport stopped); live
+// automation changes only the atomic remapMuted mask, once per parameter change.
+using RouteGates = uint64_t;
+constexpr unsigned routeGate(RouteGates g,unsigned i) noexcept {
+    return unsigned((g>>(6*i))&63u);
+}
+inline bool parseGatedDestinations(const char* p,Destinations& result,RouteGates& gates) noexcept {
+    if(!p) return false;
+    Destinations d=0; RouteGates g=0; unsigned i=0;
+    auto space=[](char c){return c==' ' || c=='\t' || c=='\r' || c=='\n';};
+    auto number=[&](unsigned limit,unsigned& n){
+        if(*p<'0' || *p>'9') return false;
+        n=0;
+        do {n=n*10+unsigned(*p-'0'); if(n>limit) return false; ++p;}
+        while(*p>='0' && *p<='9');
+        return true;
+    };
+    for(;;) {
+        while(space(*p)) ++p;
+        unsigned n=0,group=0;
+        if(!number(127,n) || i>=MaxDestinations || contains(d,n)) return false;
+        while(space(*p)) ++p;
+        if(*p=='@') {
+            ++p; while(space(*p)) ++p;
+            if(!number(Slots,group) || group==0) return false;
+            while(space(*p)) ++p;
+        }
+        d=append(d,n); g|=RouteGates(group)<<(6*i); ++i;
+        if(*p==0) {result=d; gates=g; return true;}
+        if(*p++!=',') return false;
+    }
+}
+constexpr Destinations gatedDestinations(unsigned source,Destinations d,RouteGates g,uint32_t disabled) noexcept {
+    if(!g || !disabled) return d;
+    Destinations out=0; unsigned shift=0;
+    for(;d;d>>=8,g>>=6) {
+        const unsigned group=unsigned(g&63u);
+        if(group==0 || (group<=Slots && !(disabled&(uint32_t(1)<<(group-1))))) {
+            out|=(d&255u)<<shift; shift+=8;
+        }
+    }
+    // Full replacement switched off: revert to the original input.
+    return out?out:single(source);
+}
+constexpr bool isBlocked(uint64_t rule,uint32_t muted) noexcept {
+    return blocked(rule) || (groups(rule)&muted)!=0;
+}
 struct Decision { bool send=true; uint8_t note=0; };
 struct Run { Destinations targets=0; uint32_t count=0; };
 struct History {
@@ -146,10 +196,15 @@ class Engine {
 public:
     Destinations noteMulti(unsigned ch,unsigned n,bool attack,uint64_t rule,
                            uint32_t muted,bool enabled,Destinations mapping=0) noexcept {
+        const auto targets=attack
+            ? (enabled && isBlocked(rule,muted)
+                ? Destinations(0) : !enabled ? single(n) : mapping ? mapping : single(dest(rule)))
+            : Destinations(0);
+        return noteResolved(ch,n,attack,targets);
+    }
+    Destinations noteResolved(unsigned ch,unsigned n,bool attack,Destinations targets) noexcept {
         auto& h=histories[index(ch,n)];
         if(attack) {
-            const auto targets=enabled && (blocked(rule) || (groups(rule)&muted))
-                ? Destinations(0) : !enabled ? single(n) : mapping ? mapping : single(dest(rule));
             if(!h.push(targets)) return 0;
             for(auto d=targets;d;d>>=8) ++active[index(ch,first(d))];
             return targets;
