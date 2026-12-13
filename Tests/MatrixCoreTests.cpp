@@ -49,6 +49,29 @@ int main()
     CHECK(multi.noteMulti(8,62,false,rule,0,true)==pmm::single(33));
     CHECK(multi.noteMulti(8,76,true,pmm::pack(98,false,1),1,true,routes)==0);
     CHECK(multi.noteMulti(8,76,false,rule,0,true)==0);
+    pmm::RouteGates gates=0;
+    CHECK(pmm::parseGatedDestinations("110, 98@1, 76@2, 77@2",routes,gates));
+    CHECK(pmm::routeGate(gates,0)==0 && pmm::routeGate(gates,1)==1 && pmm::routeGate(gates,2)==2);
+    CHECK(pmm::gatedDestinations(110,routes,gates,0)==routes);
+    CHECK(pmm::gatedDestinations(110,routes,gates,3)==pmm::single(110));
+    CHECK(pmm::gatedDestinations(110,routes,gates,2)==pmm::append(pmm::single(110),98));
+    CHECK(pmm::gatedDestinations(110,routes,gates,1)==pmm::append(pmm::append(pmm::single(110),76),77));
+    CHECK(pmm::parseGatedDestinations("98@32",routes,gates));
+    CHECK(pmm::gatedDestinations(110,routes,gates,0x80000000u)==pmm::single(110));
+    CHECK(pmm::gatedDestinations(110,routes,gates,0)==pmm::single(98));
+    for(auto bad: {"1@0","1@33","1@","1@2,1@3","128@1","1@-1","1@2,"})
+        CHECK(!pmm::parseGatedDestinations(bad,routes,gates));
+    CHECK(pmm::parseGatedDestinations("98,33,72",routes,gates) && gates==0);
+    CHECK(pmm::gatedDestinations(76,routes,gates,0xffffffffu)==routes);
+    CHECK(pmm::parseGatedDestinations("110,98@1",routes,gates));
+    multi.reset();
+    CHECK(multi.noteResolved(11,110,true,pmm::gatedDestinations(110,routes,gates,0))==routes);
+    CHECK(multi.noteResolved(11,110,false,0)==routes);
+    CHECK(multi.noteResolved(11,110,true,pmm::gatedDestinations(110,routes,gates,1))==pmm::single(110));
+    CHECK(multi.noteResolved(11,110,false,0)==pmm::single(110));
+    CHECK(pmm::isBlocked(pmm::pack(110,false,0x80000000u),0x80000000u));
+    CHECK(!pmm::isBlocked(pmm::pack(110,false,1),0xfffffffeu));
+    CHECK(pmm::isBlocked(pmm::pack(110,true,0),0));
     pmm::Rules r;
     pmm::Engine e;
     for (unsigned ch=0; ch<16; ++ch)
