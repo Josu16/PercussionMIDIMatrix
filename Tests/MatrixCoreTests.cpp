@@ -26,6 +26,29 @@ int main()
     CHECK(pmm::velocitySettings(combined)==packed);
     CHECK(pmm::transformVelocity(127,packed)==100);
     CHECK(pmm::withVelocity(combined,0)==pmm::pack(90,true,0xffffffffu));
+    pmm::Destinations routes=0;
+    CHECK(pmm::parseDestinations("98, 33, 72",routes));
+    CHECK(pmm::destinationCount(routes)==3);
+    CHECK(pmm::first(routes)==98 && pmm::first(routes>>8)==33 && pmm::first(routes>>16)==72);
+    for(auto bad: {"","1,","1,1","128","-1","1 2","1,,2","0,1,2,3,4,5,6,7,8"})
+        CHECK(!pmm::parseDestinations(bad,routes));
+    CHECK(pmm::parseDestinations("0,127,1,2,3,4,5,6",routes));
+    CHECK(pmm::destinationCount(routes)==8);
+    CHECK(pmm::parseDestinations("98,33,72",routes));
+    pmm::Engine multi;
+    auto rule=pmm::pack(98,false,0);
+    CHECK(multi.noteMulti(8,76,true,rule,0,true,routes)==routes);
+    CHECK(multi.noteMulti(8,76,false,rule,0,true,pmm::single(1))==routes);
+    CHECK(multi.noteMulti(8,76,true,rule|pmm::Block,0,true,routes)==0);
+    CHECK(multi.noteMulti(8,76,false,rule,0,true,routes)==0);
+    CHECK(multi.noteMulti(8,76,true,rule,0,false,routes)==pmm::single(76));
+    CHECK(multi.noteMulti(8,76,false,rule,0,true,routes)==pmm::single(76));
+    CHECK(multi.noteMulti(8,76,true,rule,0,true,routes)==routes);
+    CHECK(multi.noteMulti(8,62,true,pmm::pack(33,false,0),0,true)==pmm::single(33));
+    CHECK(multi.noteMulti(8,76,false,rule,0,true)==pmm::append(pmm::single(98),72));
+    CHECK(multi.noteMulti(8,62,false,rule,0,true)==pmm::single(33));
+    CHECK(multi.noteMulti(8,76,true,pmm::pack(98,false,1),1,true,routes)==0);
+    CHECK(multi.noteMulti(8,76,false,rule,0,true)==0);
     pmm::Rules r;
     pmm::Engine e;
     for (unsigned ch=0; ch<16; ++ch)
