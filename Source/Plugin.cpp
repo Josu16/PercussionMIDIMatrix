@@ -5,7 +5,8 @@
 
 class MatrixEditor;
 class PercussionMatrix final : public juce::AudioProcessor,
-                               private juce::AudioProcessorParameter::Listener
+                               private juce::AudioProcessorParameter::Listener,
+                               public juce::ChangeBroadcaster
 {
 public:
     PercussionMatrix() : AudioProcessor(BusesProperties())
@@ -150,6 +151,14 @@ public:
         const std::lock_guard<std::mutex> lock(meta);
         if(i<pmm::Slots) remapNames[i]=name.substring(0,64);
     }
+    // Configuration is not an AU parameter. Notify the host after an edit
+    // so it can mark the preset/concert state as changed.
+    void configurationEdited() {
+        updateHostDisplay(juce::AudioProcessorListener::ChangeDetails{}.withNonParameterStateChanged(true));
+    }
+    uint64_t restoreRevision() const noexcept {
+        return restoredRevision.load(std::memory_order_acquire);
+    }
     void getStateInformation(juce::MemoryBlock& block) override {
         const std::lock_guard<std::mutex> lock(meta);
         juce::XmlElement root("PMM");
@@ -191,70 +200,81 @@ public:
         copyXmlToBinary(root,block);
     }
     void setStateInformation(const void* data,int size) override {
-        if (data==nullptr) return;
-        // Preserve v0.1 session compatibility.
-        if (size==2) {
-            const auto* b=static_cast<const uint8_t*>(data);
-            if (b[0]==1 && b[1]<=1) {
-                const std::lock_guard<std::mutex> lock(meta);
-                rules.defaults();
-                for (unsigned i=0;i<pmm::Slots;++i) {
-                    infos[i]={}; group[i]->setValueNotifyingHost(1.0f);
-                    remapNames[i]=juce::String{}; remapGroup[i]->setValueNotifyingHost(1.0f);
+        if(data==nullptr || size<=0) return;
+        // Parse first. Unsupported or corrupt outer state must not clear the current state.
+        const auto* bytes=static_cast<const uint8_t*>(data);
+        const bool legacy=size==2 && bytes[0]==1 && bytes[1]<=1;
+        std::unique_ptr<juce::XmlElement> root;
+        if(!legacy) {
+            root=getXmlFromBinary(data,size);
+            if(!root || !root->hasTagName("PMM")) return;
+            const int version=root->getIntAttribute("version");
+            if(version!=4 && version!=10 && version!=11 && version!=12) return;
+        }
+        std::array<bool,pmm::Slots> groupValues,remapValues;
+        groupValues.fill(true); remapValues.fill(true);
+        const bool masterValue=legacy ? bytes[1]!=0 : root->getBoolAttribute("enabled",true);
+        {
+            const std::lock_guard<std::mutex> lock(meta);
+            if(legacy) rules.defaults();
+            else for(unsigned c=0;c<pmm::Channels;++c)
+                for(unsigned n=0;n<pmm::Notes;++n) {
+                    rules.set(c,n,pmm::pack(n,false,0));
+                    rules.mappings[pmm::index(c,n)].store(0,std::memory_order_relaxed);
+                    rules.routeGates[pmm::index(c,n)].store(0,std::memory_order_relaxed);
                 }
-                enabled->setValueNotifyingHost(float(b[1]));
+            for(unsigned i=0;i<pmm::Slots;++i) {
+                infos[i]={}; remapNames[i]=juce::String{};
             }
-            return;
-        }
-        auto root=getXmlFromBinary(data,size);
-        if (!root || !root->hasTagName("PMM") || (root->getIntAttribute("version")!=4 && root->getIntAttribute("version")!=10 && root->getIntAttribute("version")!=11 && root->getIntAttribute("version")!=12)) return;
-        const std::lock_guard<std::mutex> lock(meta);
-        for (unsigned c=0;c<pmm::Channels;++c)
-            for (unsigned n=0;n<pmm::Notes;++n) {
-                rules.set(c,n,pmm::pack(n,false,0));
-                rules.mappings[pmm::index(c,n)].store(0,std::memory_order_relaxed);
-                rules.routeGates[pmm::index(c,n)].store(0,std::memory_order_relaxed);
-            }
-        for (unsigned i=0;i<pmm::Slots;++i) {
-            infos[i]={}; group[i]->setValueNotifyingHost(1.0f);
-                    remapNames[i]=juce::String{}; remapGroup[i]->setValueNotifyingHost(1.0f);
-        }
-        for (auto* g : root->getChildIterator()) {
-            if(g->hasTagName("R")) {
-                const int i=g->getIntAttribute("id",-1);
-                if(i>=0 && i<int(pmm::Slots)) {
-                    remapNames[unsigned(i)]=g->getStringAttribute("name").substring(0,64);
-                    remapGroup[unsigned(i)]->setValueNotifyingHost(g->getBoolAttribute("on",true)?1.0f:0.0f);
+            if(root) {
+                for(auto* g:root->getChildIterator()) {
+                    const int i=g->getIntAttribute("id",-1);
+                    if(i<0 || i>=int(pmm::Slots)) continue;
+                    const auto slot=unsigned(i);
+                    if(g->hasTagName("R")) {
+                        remapNames[slot]=g->getStringAttribute("name").substring(0,64);
+                        remapValues[slot]=g->getBoolAttribute("on",true);
+                    } else if(g->hasTagName("G")) {
+                        const int ch=g->getIntAttribute("ch",-1);
+                        if(ch< -1 || ch>=int(pmm::Channels)) continue;
+                        infos[slot]={g->getStringAttribute("name").substring(0,64),ch};
+                        groupValues[slot]=g->getBoolAttribute("on",true);
+                    }
                 }
-                continue;
-            }
-            if (!g->hasTagName("G")) continue;
-            const int i=g->getIntAttribute("id",-1), ch=g->getIntAttribute("ch",-1);
-            if (i<0 || i>=int(pmm::Slots) || ch< -1 || ch>=16) continue;
-            infos[unsigned(i)]={g->getStringAttribute("name").substring(0,64),ch};
-            group[unsigned(i)]->setValueNotifyingHost(g->getBoolAttribute("on",true)?1.0f:0.0f);
-        }
-        for (auto* x : root->getChildIterator()) {
-            if (!x->hasTagName("N")) continue;
-            const int c=x->getIntAttribute("ch",-1), n=x->getIntAttribute("n",-1);
-            if (c<0 || c>=16 || n<0 || n>=128) continue;
-            const uint64_t r=uint64_t(x->getStringAttribute("rule").getHexValue64());
-            uint32_t mask=pmm::groups(r);
-            for (unsigned i=0;i<pmm::Slots;++i)
-                if (infos[i].channel!=c) mask &= ~(uint32_t(1)<<i);
-            const auto base = pmm::pack(pmm::dest(r),pmm::blocked(r),mask);
-            const auto v = root->getIntAttribute("version")>=10
-                ? pmm::normalizeVelocity(uint32_t(x->getIntAttribute("velocity",0))) : 0u;
-            rules.set(unsigned(c),unsigned(n),pmm::withVelocity(base,v));
-            pmm::Destinations mapping=0;
-            pmm::RouteGates gates=0;
-            if(root->getIntAttribute("version")>=11 && pmm::parseGatedDestinations(x->getStringAttribute("destinations").toRawUTF8(),mapping,gates)) {
-                const auto i=pmm::index(unsigned(c),unsigned(n));
-                rules.routeGates[i].store(gates,std::memory_order_relaxed);
-                rules.mappings[i].store(mapping,std::memory_order_relaxed);
+                for(auto* x:root->getChildIterator()) {
+                    if(!x->hasTagName("N")) continue;
+                    const int c=x->getIntAttribute("ch",-1),n=x->getIntAttribute("n",-1);
+                    if(c<0 || c>=int(pmm::Channels) || n<0 || n>=int(pmm::Notes)) continue;
+                    const auto r=uint64_t(x->getStringAttribute("rule").getHexValue64());
+                    uint32_t mask=pmm::groups(r);
+                    for(unsigned i=0;i<pmm::Slots;++i)
+                        if(infos[i].channel!=c) mask &= ~(uint32_t(1)<<i);
+                    const auto base=pmm::pack(pmm::dest(r),pmm::blocked(r),mask);
+                    const auto v=root->getIntAttribute("version")>=10
+                        ? pmm::normalizeVelocity(uint32_t(x->getIntAttribute("velocity",0))) : 0u;
+                    rules.set(unsigned(c),unsigned(n),pmm::withVelocity(base,v));
+                    pmm::Destinations mapping=0;
+                    pmm::RouteGates gates=0;
+                    if(root->getIntAttribute("version")>=11 &&
+                       pmm::parseGatedDestinations(x->getStringAttribute("destinations").toRawUTF8(),mapping,gates)) {
+                        const auto i=pmm::index(unsigned(c),unsigned(n));
+                        rules.routeGates[i].store(gates,std::memory_order_relaxed);
+                        rules.mappings[i].store(mapping,std::memory_order_relaxed);
+                    }
+                }
             }
         }
-        enabled->setValueNotifyingHost(root->getBoolAttribute("enabled",true)?1.0f:0.0f);
+        // Never invoke host/parameter listeners while holding the metadata lock.
+        // Restore final values only, avoiding intermediate reset notifications.
+        for(unsigned i=0;i<pmm::Slots;++i) {
+            group[i]->setValueNotifyingHost(groupValues[i]?1.0f:0.0f);
+            remapGroup[i]->setValueNotifyingHost(remapValues[i]?1.0f:0.0f);
+        }
+        enabled->setValueNotifyingHost(masterValue?1.0f:0.0f);
+        restoredRevision.fetch_add(1,std::memory_order_release);
+        // May be called off the message thread. The broadcaster delivers on the
+        // message thread, coalesces pending loads and owns callback lifetime.
+        sendChangeMessage();
     }
     pmm::Rules rules;
     juce::AudioParameterBool* enabled=nullptr;
@@ -272,19 +292,21 @@ private:
     pmm::Engine engine;
     juce::MidiBuffer scratch;
     std::mutex meta;
+    std::atomic<uint64_t> restoredRevision{0};
     std::array<GroupInfo,pmm::Slots> infos{};
     std::array<juce::String,pmm::Slots> remapNames{};
 };
 
-class MatrixEditor final : public juce::AudioProcessorEditor
+class MatrixEditor final : public juce::AudioProcessorEditor,
+                           private juce::ChangeListener
 {
 public:
     explicit MatrixEditor(PercussionMatrix& owner) : AudioProcessorEditor(owner), p(owner)
     {
         setSize(920,730);
-        addAndMakeVisible(title); title.setText("PERCUSSION MIDI MATRIX  /  1.2.0",juce::dontSendNotification);
+        addAndMakeVisible(title); title.setText("PERCUSSION MIDI MATRIX  /  1.2.1",juce::dontSendNotification);
         title.setFont(juce::Font(juce::FontOptions(20.0f,juce::Font::bold)));
-        addAndMakeVisible(channel);
+        addAndMakeVisible(channel); channel.setComponentID("midi-channel");
         for (int i=1;i<=16;++i) channel.addItem("Channel "+juce::String(i),i);
         channel.setSelectedId(9);
         channel.onChange=[this]{ refresh(); };
@@ -293,41 +315,43 @@ public:
         addAndMakeVisible(mode);
         mode.addItem("Block / allow",1); mode.addItem("Group membership",2); mode.addItem("Remap / velocity",3);
         mode.setSelectedId(1); mode.onChange=[this]{refresh();};
-        addAndMakeVisible(slot);
+        addAndMakeVisible(slot); slot.setComponentID("mute-group-selector");
         for(int i=1;i<=int(pmm::Slots);++i) slot.addItem("Group "+juce::String(i),i);
         slot.setSelectedId(1); slot.onChange=[this]{refresh();};
         addAndMakeVisible(name); name.setTextToShowWhenEmpty("Group name",juce::Colours::grey);
         addAndMakeVisible(create); create.setButtonText("Assign group");
         create.onClick=[this]{
+            if(!currentView()) return;
             const auto g=p.info(gid());
             if (g.channel<0 || g.channel==int(ch())) {
                 p.assignGroup(gid(),int(ch()),name.getText().isEmpty() ? "Group "+juce::String(gid()+1) : name.getText());
-                refresh();
+                edited();
             }
         };
         addAndMakeVisible(remove); remove.setButtonText("Delete group");
-        remove.onClick=[this]{p.assignGroup(gid(),-1,{});refresh();};
+        remove.onClick=[this]{if(!currentView()) return; p.assignGroup(gid(),-1,{});edited();};
         addAndMakeVisible(groupOn); groupOn.setButtonText("Group enabled");
-        addAndMakeVisible(remapSlot);
+        addAndMakeVisible(remapSlot); remapSlot.setComponentID("remap-group-selector");
         for(int i=1;i<=int(pmm::Slots);++i) remapSlot.addItem("Remap Group "+juce::String(i),i);
         remapSlot.setSelectedId(1,juce::dontSendNotification);
         remapSlot.onChange=[this]{refreshRemapGroup();};
         addAndMakeVisible(remapNameField);
         remapNameField.setTextToShowWhenEmpty("Optional remap group name",juce::Colours::grey);
         addAndMakeVisible(renameRemap); renameRemap.setButtonText("Save name");
-        renameRemap.onClick=[this]{p.setRemapName(rgid(),remapNameField.getText());refreshRemapGroup();};
+        renameRemap.onClick=[this]{if(!currentView()) return; p.setRemapName(rgid(),remapNameField.getText());edited();};
         addAndMakeVisible(remapOn); remapOn.setButtonText("Remap enabled");
         addAndMakeVisible(remapHint);
         remapHint.setText("Use note@group, e.g. 110,98@1",juce::dontSendNotification);
         addAndMakeVisible(all); all.setButtonText("Allow all");
-        all.onClick=[this]{ for(unsigned n=0;n<128;++n) p.rules.set(ch(),n,p.rules.get(ch(),n)&~uint64_t(pmm::Block)); refresh(); };
+        all.onClick=[this]{ if(!currentView()) return; for(unsigned n=0;n<128;++n) p.rules.set(ch(),n,p.rules.get(ch(),n)&~uint64_t(pmm::Block)); edited(); };
         addAndMakeVisible(none); none.setButtonText("Block all");
-        none.onClick=[this]{ for(unsigned n=0;n<128;++n) p.rules.set(ch(),n,p.rules.get(ch(),n)|pmm::Block); refresh(); };
-        addAndMakeVisible(target);
+        none.onClick=[this]{ if(!currentView()) return; for(unsigned n=0;n<128;++n) p.rules.set(ch(),n,p.rules.get(ch(),n)|pmm::Block); edited(); };
+        addAndMakeVisible(target); target.setComponentID("remap-target");
         target.setTextToShowWhenEmpty("Destinations: 110,98@1,76@2",juce::Colours::grey);
         addAndMakeVisible(remapStatus);
         addAndMakeVisible(apply); apply.setButtonText("Apply remap");
         apply.onClick=[this]{
+            if(!currentView()) return;
             pmm::Destinations d=0; pmm::RouteGates gates=0;
             if(!pmm::parseGatedDestinations(target.getText().toRawUTF8(),d,gates)) {
                 remapStatus.setText("1-8 notes; optional @1-32",juce::dontSendNotification);
@@ -336,10 +360,11 @@ public:
             const auto i=pmm::index(ch(),selected);
             p.rules.routeGates[i].store(gates,std::memory_order_relaxed);
             p.rules.mappings[i].store(d,std::memory_order_relaxed);
-            refresh();
+            edited();
         };
         addAndMakeVisible(clear); clear.setButtonText("Remove remap");
         clear.onClick=[this]{
+            if(!currentView()) return;
             // Publish identity first, then make the legacy fallback identity too.
             auto& mapping=p.rules.mappings[pmm::index(ch(),selected)];
             p.rules.routeGates[pmm::index(ch(),selected)].store(0,std::memory_order_relaxed);
@@ -347,9 +372,11 @@ public:
             const auto r=p.rules.get(ch(),selected);
             p.rules.set(ch(),selected,pmm::withVelocity(pmm::pack(selected,pmm::blocked(r),pmm::groups(r)),pmm::velocitySettings(r)));
             // Keep the authoritative identity mapping to avoid a two-word race.
-            refresh();
+            edited();
         };
         addAndMakeVisible(detail);
+        addAndMakeVisible(reloadView); reloadView.setButtonText("Refresh view");
+        reloadView.onClick=[this]{refresh();};
         addAndMakeVisible(velocityTitle);
         velocityTitle.setText("VELOCITY  /  selected input note  /  Apply to save",juce::dontSendNotification);
         velocityTitle.setFont(juce::Font(juce::FontOptions(14.0f,juce::Font::bold)));
@@ -363,14 +390,16 @@ public:
         addAndMakeVisible(maxLabel); maxLabel.setText("Max",juce::dontSendNotification);
         addAndMakeVisible(applyVelocity); applyVelocity.setButtonText("Apply velocity");
         applyVelocity.onClick=[this]{
+            if(!currentView()) return;
             const auto r=p.rules.get(ch(),selected);
             const auto v=pmm::packVelocity(int(offset.getValue()),int(minimum.getValue()),int(maximum.getValue()),
                                            offsetOn.getToggleState(),limitOn.getToggleState());
-            p.rules.set(ch(),selected,pmm::withVelocity(r,v)); refresh();
+            p.rules.set(ch(),selected,pmm::withVelocity(r,v)); edited();
         };
         addAndMakeVisible(clearVelocity); clearVelocity.setButtonText("Reset velocity");
         clearVelocity.onClick=[this]{
-            p.rules.set(ch(),selected,pmm::withVelocity(p.rules.get(ch(),selected),0)); refresh();
+            if(!currentView()) return;
+            p.rules.set(ch(),selected,pmm::withVelocity(p.rules.get(ch(),selected),0)); edited();
         };
         minimum.onValueChange=[this]{
             if(minimum.getValue()>maximum.getValue()) maximum.setValue(minimum.getValue(),juce::dontSendNotification);
@@ -381,19 +410,27 @@ public:
         offsetOn.onClick=[this]{updateVelocityControls();};
         limitOn.onClick=[this]{updateVelocityControls();};
         for(unsigned n=0;n<128;++n) {
-            addAndMakeVisible(notes[n]);
+            addAndMakeVisible(notes[n]); notes[n].setComponentID("note-"+juce::String(n));
             notes[n].setLookAndFeel(&noteLook);
             notes[n].onClick=[this,n]{
+                if(!currentView()) return;
                 auto r=p.rules.get(ch(),n);
-                if (mode.getSelectedId()==1) p.rules.set(ch(),n,r^pmm::Block);
-                if (mode.getSelectedId()==2 && p.info(gid()).channel==int(ch()))
-                    p.rules.set(ch(),n,r^(uint64_t(1)<<(8+gid())));
-                selected=n; refresh();
+                bool changed=false;
+                if(mode.getSelectedId()==1) {p.rules.set(ch(),n,r^pmm::Block);changed=true;}
+                if(mode.getSelectedId()==2 && p.info(gid()).channel==int(ch())) {
+                    p.rules.set(ch(),n,r^(uint64_t(1)<<(8+gid())));changed=true;
+                }
+                selected=n;
+                if(changed) edited(); else refresh();
             };
         }
+        p.addChangeListener(this);
         refresh();
     }
-    ~MatrixEditor() override { for(auto& b:notes) b.setLookAndFeel(nullptr); }
+    ~MatrixEditor() override {
+        p.removeChangeListener(this);
+        for(auto& b:notes) b.setLookAndFeel(nullptr);
+    }
     void paint(juce::Graphics& g) override { g.fillAll(juce::Colour(0xff20262c)); }
     void resized() override {
         auto a=getLocalBounds().reduced(14);
@@ -409,7 +446,7 @@ public:
         remapOn.setBounds(row.removeFromLeft(140).reduced(2));
         remapHint.setBounds(row.reduced(2));
         row=a.removeFromTop(30); all.setBounds(row.removeFromLeft(100).reduced(2));
-        none.setBounds(row.removeFromLeft(100).reduced(2)); detail.setBounds(row.reduced(2));
+        none.setBounds(row.removeFromLeft(100).reduced(2)); reloadView.setBounds(row.removeFromRight(110).reduced(2)); detail.setBounds(row.reduced(2));
         const int w=a.getWidth()/16, h=42;
         for(unsigned n=0;n<128;++n)
             notes[n].setBounds(a.getX()+int(n%16)*w,a.getY()+int(n/16)*h,w,h);
@@ -428,6 +465,18 @@ public:
         clearVelocity.setBounds(row.removeFromLeft(150).reduced(2));
     }
 private:
+    void changeListenerCallback(juce::ChangeBroadcaster* source) override {
+        if(source==&p && displayedRevision!=p.restoreRevision()) refresh();
+    }
+    bool currentView() {
+        if(displayedRevision==p.restoreRevision()) return true;
+        refresh();
+        return false; // Do not apply a click based on stale controls.
+    }
+    void edited() {
+        refresh();
+        p.configurationEdited();
+    }
     pmm::Destinations destinations(unsigned n,uint64_t rule) const {
         const auto d=p.rules.mappings[pmm::index(ch(),n)].load(std::memory_order_relaxed);
         return d?d:pmm::single(pmm::dest(rule));
@@ -472,6 +521,7 @@ private:
         }
     }
     void refresh() {
+        displayedRevision=p.restoreRevision();
         refreshRemapGroup();
         const auto selectedGroup=gid();
         const auto g=p.info(selectedGroup);
@@ -544,12 +594,13 @@ private:
     juce::Label remapHint;
     juce::TextEditor name;
     juce::ToggleButton master,groupOn,offsetOn,limitOn;
-    juce::TextButton create,remove,all,none,apply,clear,applyVelocity,clearVelocity;
+    juce::TextButton create,remove,all,none,apply,clear,applyVelocity,clearVelocity,reloadView;
     juce::TextEditor target;
     juce::Slider offset,minimum,maximum;
     std::array<juce::TextButton,128> notes;
     std::unique_ptr<juce::ButtonParameterAttachment> masterAttach,groupAttach,remapAttach;
     unsigned selected=36;
+    uint64_t displayedRevision=0;
     int attached=-1,remapAttached=-1;
 };
 juce::AudioProcessorEditor* PercussionMatrix::createEditor() { return new MatrixEditor(*this); }

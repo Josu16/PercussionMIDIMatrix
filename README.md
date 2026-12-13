@@ -1,4 +1,4 @@
-# Percussion MIDI Matrix v1.2.0 — release candidate
+# Percussion MIDI Matrix v1.2.1 — release candidate
 
 Native AUv2 MIDI FX for Intel x86-64, macOS 11 deployment target and MainStage. Keep the v0.4.0 binary and a copy of your concert for rollback.
 
@@ -20,11 +20,14 @@ User measurements on a MacBook Pro 2012, Big Sur, MainStage 3.6.3, 48 kHz / 64 s
 ## Acceptance before live use
 Save a backup concert and old binary; verify state migration, group mappings, remap, offsets and limits on multiple channels; test notes 1 and 127 and zero-velocity releases, group changes and many-to-one remaps; reopen saved concert and confirm rules; run a sustained rehearsal at 48 kHz/64 samples with three instances. CI auval does not substitute for these checks. The binary is ad-hoc signed, not notarized.
 
-## v1.2.0 hotfix
+## v1.0.1 hotfix
 Preserve the group selector ID when updating names and guard invalid indices. Regression test models JUCE 8.0.9 selection invalidation. MIDI engine and saved state format unchanged. Host confirmation required.
 
-## v1.2.0
+## v1.1.0
 Remap / velocity mode accepts one to eight distinct destinations separated by commas, e.g. 98, 33, 72. All outputs share the source-note velocity rule, channel and sample position; the source is replaced unless explicitly listed. Input blocking and group filtering precede fan-out, destination rules are not reapplied. Note Off follows the recorded list even after editing; shared output pitches retain the existing final-release policy. The note grid uses compact labels (source>destination for a single mapping, source +N for multiple) and full lists in tooltips and selected-note detail. Saved velocity preview shows output for inputs 40, 80, 120; Apply velocity is still required. State schema 11 reads schemas 4 and 10; old remaps migrate unchanged. Keep a backup concert before opening with this version; older versions cannot read schema 11. More output notes increase downstream instrument voice load, and JUCE output buffers may grow. No performance or live stability claim until tested.
 
 ## v1.2.0 — dynamic remap groups
 32 additional fixed AU parameters Remap Group 1–32, default ON. Existing Group 1–32 and master IDs unchanged. In Remap / velocity mode enter `110, 98@1, 76@2, 77@2` and Apply remap. Untagged outputs always pass; @N outputs pass only when remap group N is enabled. If every destination is gated off, original source note passes. A group may control multiple sources/channels. Rename the group using the separate remap group row, Save name; the AU parameter remains numbered. Existing ungated mappings are unchanged. Blocking the source always takes precedence. Note Off uses actual emitted destinations, not current group settings. Configuration edits (destination list, group tags, state load) should be made with playback stopped; live parameter toggles are atomic and sampled per MIDI block. At most 8 unique destinations. State schema 12 reads 4/10/11 and legacy two-byte state. Keep a backup for downgrade. No CPU benchmark or host validation yet.
+
+## v1.2.1 — preset restoration hotfix
+After any supported state is loaded, the processor posts a coalesced asynchronous change notification to the editor. An already-open editor refreshes group labels, selected-note controls, matrix and remap/velocity settings. No timer or change to processBlock. Refresh view is a read-only manual fallback. Configuration edits send the JUCE non-parameter state change hint to the host; the host decides when to persist. Parameter notifications on restore occur after releasing the metadata mutex. State schema remains 12 and all 65 AU parameter IDs are unchanged. A macOS regression test loads a fixture with the editor already open, saves it, loads into a fresh processor, checks MIDI behavior and legacy migration. MainStage preset recall still needs verification in the actual host. Stop playback when loading presets or editing rules.
