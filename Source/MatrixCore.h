@@ -8,7 +8,7 @@
 namespace pmm {
 constexpr unsigned Channels = 16, Notes = 128, Slots = 32, Runs = 8;
 constexpr unsigned Block = 1u << 7;
-constexpr unsigned Suppressed = 128;
+constexpr unsigned MaxDestinations = 8;
 constexpr unsigned index(unsigned ch, unsigned note) noexcept { return ch * Notes + note; }
 constexpr uint64_t pack(unsigned dest, bool blocked, uint32_t groups) noexcept {
     return uint64_t(dest) | (blocked ? Block : 0u) | (uint64_t(groups) << 8);
@@ -58,11 +58,13 @@ static_assert(std::atomic<uint32_t>::is_always_lock_free, "Native lock-free 32-b
 struct Rules {
     std::array<std::atomic<uint64_t>, Channels * Notes> data{};
     std::atomic<uint32_t> muted{0};
+    std::array<std::atomic<uint64_t>,Channels*Notes> mappings{};
     Rules() noexcept { defaults(); }
     void defaults() noexcept {
         for (unsigned ch = 0; ch < Channels; ++ch)
             for (unsigned n = 0; n < Notes; ++n)
-                data[index(ch,n)].store(pack(n, ch == 8 && excluded(n), 0), std::memory_order_relaxed);
+                { data[index(ch,n)].store(pack(n, ch == 8 && excluded(n), 0), std::memory_order_relaxed);
+                  mappings[index(ch,n)].store(0,std::memory_order_relaxed); }
     }
     uint64_t get(unsigned ch, unsigned n) const noexcept {
         return data[index(ch,n)].load(std::memory_order_relaxed);
@@ -72,82 +74,114 @@ struct Rules {
     }
 };
 
-struct Decision {
-    bool send = true;
-    uint8_t note = 0;
-};
-
-// Audio-thread-owned FIFO of runs of identical destinations per input note.
-// Repeated drum hits with the same destination use just one run.
-// Suppressed attacks are tracked too, so their releases cannot kill another hit.
-struct Run { uint32_t count = 0; uint8_t target = 0; };
+// A destination list is eight bytes, each pitch encoded as pitch+1.
+// Zero denotes the end (or a suppressed attack). No allocation.
+using Destinations = uint64_t;
+constexpr Destinations single(unsigned n) noexcept { return Destinations(n+1); }
+constexpr unsigned first(Destinations d) noexcept { return unsigned(d & 255u)-1u; }
+constexpr bool contains(Destinations d,unsigned n) noexcept {
+    for (;d;d>>=8) if (first(d)==n) return true;
+    return false;
+}
+constexpr unsigned destinationCount(Destinations d) noexcept {
+    unsigned count=0; for (;d;d>>=8) ++count; return count;
+}
+constexpr Destinations append(Destinations d,unsigned n) noexcept {
+    if(n>=Notes || contains(d,n)) return d;
+    const auto count=destinationCount(d);
+    return count<MaxDestinations ? d | (single(n)<<(count*8)) : d;
+}
+// Accept one to eight comma-separated pitches; reject duplicates,
+// malformed values, empty fields and values outside MIDI range.
+inline bool parseDestinations(const char* p,Destinations& result) noexcept {
+    if(!p) return false;
+    Destinations d=0;
+    auto space=[](char c){return c==' ' || c=='\t' || c=='\r' || c=='\n';};
+    for (;;) {
+        while(space(*p)) ++p;
+        if(*p<'0' || *p>'9') return false;
+        unsigned n=0;
+        do { n=n*10+unsigned(*p-'0'); if(n>=Notes) return false; ++p; }
+        while(*p>='0' && *p<='9');
+        if(contains(d,n) || destinationCount(d)>=MaxDestinations) return false;
+        d=append(d,n);
+        while(space(*p)) ++p;
+        if(*p==0) { result=d; return true; }
+        if(*p++!=',') return false;
+    }
+}
+struct Decision { bool send=true; uint8_t note=0; };
+struct Run { Destinations targets=0; uint32_t count=0; };
 struct History {
     std::array<Run,Runs> run{};
-    uint32_t excess = 0;
-    uint8_t head = 0, size = 0;
-    bool push(unsigned target) noexcept {
-        if (excess != 0) {
-            if (excess != std::numeric_limits<uint32_t>::max()) ++excess;
+    uint32_t excess=0;
+    uint8_t head=0,size=0;
+    bool push(Destinations targets) noexcept {
+        if(excess!=0) {
+            if(excess!=std::numeric_limits<uint32_t>::max()) ++excess;
             return false;
         }
-        if (size != 0) {
-            auto& last = run[(head + size - 1) % Runs];
-            if (last.target == target && last.count != std::numeric_limits<uint32_t>::max()) {
+        if(size!=0) {
+            auto& last=run[(head+size-1)%Runs];
+            if(last.targets==targets && last.count!=std::numeric_limits<uint32_t>::max()) {
                 ++last.count; return true;
             }
         }
-        if (size == Runs) { excess = 1; return false; }
-        run[(head + size) % Runs] = {1, uint8_t(target)};
+        if(size==Runs) {excess=1;return false;}
+        run[(head+size)%Runs]={targets,1};
         ++size; return true;
     }
-    int pop() noexcept {
-        if (size != 0) {
-            auto& first = run[head];
-            const int target = first.target;
-            if (--first.count == 0) { head = uint8_t((head + 1) % Runs); --size; }
-            return target;
+    bool pop(Destinations& targets) noexcept {
+        if(size!=0) {
+            auto& entry=run[head]; targets=entry.targets;
+            if(--entry.count==0) {head=uint8_t((head+1)%Runs);--size;}
+            return true;
         }
-        if (excess != 0) { --excess; return Suppressed; }
-        return -1;
+        if(excess!=0) {--excess;targets=0;return true;}
+        return false;
     }
 };
 
 class Engine {
 public:
-    Decision note(unsigned ch, unsigned n, bool attack, uint64_t rule,
-                  uint32_t muted, bool enabled) noexcept {
-        auto& h = histories[index(ch,n)];
-        if (attack) {
-            const unsigned target = enabled && (blocked(rule) || (groups(rule) & muted))
-                                      ? Suppressed : enabled ? dest(rule) : n;
-            if (!h.push(target) || target == Suppressed) return {false, uint8_t(n)};
-            ++active[index(ch,target)];
-            return {true, uint8_t(target)};
+    Destinations noteMulti(unsigned ch,unsigned n,bool attack,uint64_t rule,
+                           uint32_t muted,bool enabled,Destinations mapping=0) noexcept {
+        auto& h=histories[index(ch,n)];
+        if(attack) {
+            const auto targets=enabled && (blocked(rule) || (groups(rule)&muted))
+                ? Destinations(0) : !enabled ? single(n) : mapping ? mapping : single(dest(rule));
+            if(!h.push(targets)) return 0;
+            for(auto d=targets;d;d>>=8) ++active[index(ch,first(d))];
+            return targets;
         }
-        const int old = h.pop();
-        if (old == int(Suppressed)) return {false, uint8_t(n)};
-        if (old < 0) {
-            // Unmatched releases retain original pitch unless they could
-            // interfere with another source mapped to that pitch.
-            return {active[index(ch,n)] == 0, uint8_t(n)};
+        Destinations old=0;
+        if(!h.pop(old)) return active[index(ch,n)]==0 ? single(n) : 0;
+        Destinations out=0;
+        unsigned shift=0;
+        for(auto d=old;d;d>>=8) {
+            const auto pitch=first(d);
+            auto& count=active[index(ch,pitch)];
+            if(count!=0) --count;
+            if(count==0) {out|=single(pitch)<<shift;shift+=8;}
         }
-        auto& count = active[index(ch,unsigned(old))];
-        if (count != 0) --count;
-        // MIDI 1.0 has no voice ID. Keep a converged destination held until
-        // the last outstanding attack releases. Every attack still passes.
-        return {count == 0, uint8_t(old)};
+        return out;
+    }
+    // Compatibility adapter for the original single-destination tests.
+    Decision note(unsigned ch,unsigned n,bool attack,uint64_t rule,uint32_t muted,bool enabled) noexcept {
+        const auto d=noteMulti(ch,n,attack,rule,muted,enabled);
+        return {d!=0,uint8_t(d?first(d):n)};
     }
     void resetChannel(unsigned ch) noexcept {
-        for (unsigned n = 0; n < Notes; ++n) {
-            histories[index(ch,n)] = History{};
-            active[index(ch,n)] = 0;
+        for(unsigned n=0;n<Notes;++n) {
+            histories[index(ch,n)]=History{};
+            active[index(ch,n)]=0;
         }
     }
     void reset() noexcept {
-        for (unsigned ch = 0; ch < Channels; ++ch) resetChannel(ch);
+        for(unsigned ch=0;ch<Channels;++ch) resetChannel(ch);
     }
 private:
-    std::array<History,Channels * Notes> histories{};
-    std::array<uint64_t,Channels * Notes> active{};
+    std::array<History,Channels*Notes> histories{};
+    std::array<uint64_t,Channels*Notes> active{};
 };
 }
